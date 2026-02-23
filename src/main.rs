@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use redact::apply::apply_plan;
-use redact::buffer::{IconSet, detect_navigation_target, parse_buffer, render_buffer};
+use redact::buffer::{
+    IconSet, detect_cd_navigation_target, detect_navigation_target, parse_buffer, render_buffer,
+};
 use redact::cli::{Cli, Command, StashCommand};
 use redact::clipboard::ClipboardManager;
 use redact::diff::build_plan;
@@ -149,6 +151,28 @@ fn process_saved_buffer(
         .with_context(|| format!("failed to read edited buffer {}", buffer_path.display()))?;
 
     if edited == *last_processed {
+        return Ok(());
+    }
+
+    let cd_target = match detect_cd_navigation_target(&edited, cwd) {
+        Ok(target) => target,
+        Err(e) => {
+            append_log(log_path, &[format!("error: {e}")])?;
+            *last_processed = edited;
+            return Ok(());
+        }
+    };
+
+    if let Some(next_cwd) = cd_target {
+        append_log(
+            log_path,
+            &[format!("navigation (cd): {} -> {}", cwd.display(), next_cwd.display())],
+        )?;
+        let refreshed_snapshot = collect_snapshot(&next_cwd, show_hidden)?;
+        let refreshed = render_buffer(&next_cwd, &refreshed_snapshot, icon_set);
+        write_buffer(buffer_path, &refreshed)?;
+        *cwd = next_cwd;
+        *last_processed = refreshed;
         return Ok(());
     }
 

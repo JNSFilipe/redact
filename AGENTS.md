@@ -38,7 +38,8 @@ Out of scope:
 9. Paste collisions on equal names are resolved by adding `_cpy` before the extension (or at end when no extension).
 10. Navigation into a folder is triggered by saving with an empty line immediately below an existing directory entry line.
 11. Navigation to parent is triggered by saving with an empty line immediately below `../`.
-12. Rendered listing keeps directories above regular files and aligns columns as: name | size | modified | id.
+12. If a new line starts with `cd <path>` and `<path>` resolves to an existing directory, all other edits are ignored for that save and redact navigates to that directory.
+13. Rendered listing keeps directories above regular files and aligns columns as: name | icon | size | modified | id.
 
 ## Buffer Contract
 Expected format:
@@ -52,6 +53,7 @@ Expected format:
 8. Each redact process owns one stable buffer file at `/tmp/redact/buffer-<instance-id>.redact` for its entire lifetime.
 9. Different redact instances must never share the same buffer file.
 10. Apply summaries/warnings/errors are written to `/tmp/redact/buffer-<instance-id>.log` and must not be injected into the editable buffer UI.
+11. `cd <path>` is a navigation command (new line, no `# id`) and has precedence over normal apply operations when valid.
 
 Never break backward compatibility of this format without explicit migration logic.
 

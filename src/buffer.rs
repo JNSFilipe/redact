@@ -1,7 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Local};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconSet {
@@ -55,12 +56,27 @@ pub fn render_buffer(
         });
     }
 
-    let name_width = rows.iter().map(|r| r.name.len()).max().unwrap_or(4).max(4);
-    let icon_width = rows.iter().map(|r| r.icon.len()).max().unwrap_or(4).max(4);
-    let size_width = rows.iter().map(|r| r.size.len()).max().unwrap_or(4).max(4);
+    let name_width = rows
+        .iter()
+        .map(|r| display_width(&r.name))
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let icon_width = rows
+        .iter()
+        .map(|r| display_width(&r.icon))
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let size_width = rows
+        .iter()
+        .map(|r| display_width(&r.size))
+        .max()
+        .unwrap_or(4)
+        .max(4);
     let modified_width = rows
         .iter()
-        .map(|r| r.modified.len())
+        .map(|r| display_width(&r.modified))
         .max()
         .unwrap_or(8)
         .max(8);
@@ -68,12 +84,13 @@ pub fn render_buffer(
     let mut out = String::new();
     out.push_str("# REDACT v1\n");
     out.push_str("# ============================================================\n");
-    out.push_str(&format!("# directory : {}\n", cwd.display()));
+    out.push_str(&format!("# cwd       : {}\n", cwd.display()));
     out.push_str(&format!("# entries   : {}\n", entries.len()));
     out.push_str("#\n");
     out.push_str("# commands:\n");
     out.push_str("#   c <existing-entry> # id:...    copy entry to clipboard\n");
     out.push_str("#   d <existing-entry> # id:...    move entry to clipboard (remove source)\n");
+    out.push_str("#   cd <existing-dir-path>          navigate to directory and ignore other edits on this save\n");
     out.push_str("#   p                              paste next clipboard item using original name\n");
     out.push_str("#   p <name>                       paste next clipboard item using custom name\n");
     out.push_str("#   <new-name>                     create file\n");
@@ -86,30 +103,23 @@ pub fn render_buffer(
     out.push_str("#   - add an empty line below `../`, then save, to navigate to parent directory\n");
     out.push_str("# ============================================================\n");
     out.push_str("../\n");
+    out.push_str(&format!("# cwd: {}\n", cwd.display()));
     out.push_str(&format!(
-        "# {:<name_w$} | {:<icon_w$} | {:>size_w$} | {:<mod_w$} | # id\n",
-        "name",
-        "icon",
-        "size",
-        "modified",
-        name_w = name_width,
-        icon_w = icon_width,
-        size_w = size_width,
-        mod_w = modified_width
+        "# {} | {} | {} | {} | # id\n",
+        pad_right_display("name", name_width),
+        pad_right_display("icon", icon_width),
+        pad_left_display("size", size_width),
+        pad_right_display("modified", modified_width)
     ));
 
     for row in rows {
         out.push_str(&format!(
-            "{:<name_w$} | {:<icon_w$} | {:>size_w$} | {:<mod_w$} | # id:{}\n",
-            row.name,
-            row.icon,
-            row.size,
-            row.modified,
+            "  {} | {} | {} | {} | # id:{}\n",
+            pad_right_display(&row.name, name_width),
+            pad_right_display(&row.icon, icon_width),
+            pad_left_display(&row.size, size_width),
+            pad_right_display(&row.modified, modified_width),
             row.id,
-            name_w = name_width,
-            icon_w = icon_width,
-            size_w = size_width,
-            mod_w = modified_width
         ));
     }
 
@@ -169,6 +179,84 @@ pub fn parse_buffer(contents: &str) -> Result<Vec<EditedLine>> {
     }
 
     Ok(lines)
+}
+
+pub fn detect_cd_navigation_target(contents: &str, cwd: &Path) -> Result<Option<std::path::PathBuf>> {
+    let home_dir = home_dir_from_env();
+
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed_start = raw_line.trim_start();
+
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') || trimmed_start == "../" {
+            continue;
+        }
+
+        let Some(rest) = trimmed_start.strip_prefix("cd ") else {
+            continue;
+        };
+
+        let (path_part, id_opt) = parse_id_fragment(rest)
+            .map_err(|e| anyhow!("line {line_no}: {e}"))?;
+
+        // Existing entries can legitimately start with `cd ` in their filename.
+        if id_opt.is_some() {
+            continue;
+        }
+
+        let raw_path = path_part.trim();
+        if raw_path.is_empty() {
+            bail!("line {line_no}: `cd` command requires a path");
+        }
+
+        let target = resolve_cd_candidate(raw_path, cwd, home_dir.as_deref())
+            .map_err(|e| anyhow!("line {line_no}: {e}"))?;
+
+        let canonical = std::fs::canonicalize(&target).map_err(|_| {
+            anyhow!(
+                "line {line_no}: `cd` target does not exist: {}",
+                target.display()
+            )
+        })?;
+
+        if !canonical.is_dir() {
+            bail!(
+                "line {line_no}: `cd` target is not a directory: {}",
+                canonical.display()
+            );
+        }
+
+        return Ok(Some(canonical));
+    }
+
+    Ok(None)
+}
+
+fn home_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn resolve_cd_candidate(raw_path: &str, cwd: &Path, home_dir: Option<&Path>) -> Result<PathBuf> {
+    if raw_path == "~" {
+        return home_dir
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("`cd ~` requires HOME to be set"));
+    }
+
+    if let Some(rest) = raw_path.strip_prefix("~/") {
+        let home = home_dir.ok_or_else(|| anyhow!("`cd ~/...` requires HOME to be set"))?;
+        return Ok(home.join(rest));
+    }
+
+    if raw_path.starts_with('~') {
+        bail!("unsupported home path syntax `{raw_path}` (use `~` or `~/...`)");
+    }
+
+    if Path::new(raw_path).is_absolute() {
+        Ok(PathBuf::from(raw_path))
+    } else {
+        Ok(cwd.join(raw_path))
+    }
 }
 
 pub fn detect_navigation_target(
@@ -275,6 +363,20 @@ fn format_ls_like_mtime(metadata: &std::fs::Metadata) -> String {
     } else {
         modified_dt.format("%b %e %H:%M").to_string()
     }
+}
+
+fn display_width(input: &str) -> usize {
+    UnicodeWidthStr::width(input)
+}
+
+fn pad_right_display(input: &str, width: usize) -> String {
+    let pad = width.saturating_sub(display_width(input));
+    format!("{input}{}", " ".repeat(pad))
+}
+
+fn pad_left_display(input: &str, width: usize) -> String {
+    let pad = width.saturating_sub(display_width(input));
+    format!("{}{input}", " ".repeat(pad))
 }
 
 fn icon_for_entry(entry: &crate::snapshot::EntrySnapshot, icon_set: IconSet) -> &'static str {
@@ -433,7 +535,10 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{IconSet, OpPrefix, detect_navigation_target, parse_buffer, render_buffer};
+    use super::{
+        IconSet, OpPrefix, detect_cd_navigation_target, detect_navigation_target, parse_buffer,
+        render_buffer, resolve_cd_candidate,
+    };
     use crate::snapshot::{EntryKind, EntrySnapshot};
 
     #[test]
@@ -535,6 +640,71 @@ docs/ # id:b
 ";
         let target = detect_navigation_target(input, Path::new("/tmp/root/sub"), &[]);
         assert_eq!(target, Some(PathBuf::from("/tmp/root")));
+    }
+
+    #[test]
+    fn detects_cd_navigation_target_from_new_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir(root.join("docs")).expect("mkdir");
+
+        let input = "\
+# header
+cd docs
+d old.txt # id:abc
+";
+        let target = detect_cd_navigation_target(input, root).expect("detect cd target");
+        assert_eq!(target, Some(root.join("docs").canonicalize().expect("canonicalize")));
+    }
+
+    #[test]
+    fn cd_navigation_target_rejects_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        let input = "cd does-not-exist\n";
+        let err = detect_cd_navigation_target(input, root).expect_err("must fail");
+        assert!(err.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn cd_like_existing_entry_with_id_is_not_command() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        let input = "cd notes.txt | 12 | Feb 21 11:58 | # id:abc123\n";
+        let target = detect_cd_navigation_target(input, root).expect("detect");
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn resolve_cd_candidate_expands_home_prefix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let cwd = tmp.path().join("cwd");
+        let target = resolve_cd_candidate("~/docs", &cwd, Some(&home)).expect("resolve");
+        assert_eq!(target, home.join("docs"));
+    }
+
+    #[test]
+    fn resolve_cd_candidate_uses_cwd_for_relative_paths() {
+        let cwd = PathBuf::from("/tmp/redact-root");
+        let target = resolve_cd_candidate("docs", &cwd, None).expect("resolve");
+        assert_eq!(target, cwd.join("docs"));
+    }
+
+    #[test]
+    fn detects_cd_navigation_target_from_tilde_home() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        if !home.is_dir() {
+            return;
+        }
+
+        let input = "cd ~/\n";
+        let target = detect_cd_navigation_target(&input, Path::new("/")).expect("detect");
+        assert_eq!(target, Some(home.canonicalize().expect("canonicalize")));
     }
 
     #[test]

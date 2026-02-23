@@ -89,12 +89,13 @@ Example:
 ```text
 # REDACT v1
 # ============================================================
-# directory : /abs/path
+# cwd       : /abs/path
 # entries   : 2
 #
 # commands:
 #   c <existing-entry> # id:...    copy entry to clipboard
 #   d <existing-entry> # id:...    move entry to clipboard (remove source)
+#   cd <existing-dir-path>          navigate to directory and ignore other edits on this save
 #   p                              paste next clipboard item using original name
 #   p <name>                       paste next clipboard item using custom name
 #   <new-name>                     create file
@@ -105,6 +106,7 @@ Example:
 #   - `../` is navigation-only and ignored by apply
 # ============================================================
 ../
+# cwd: /abs/path
 # name                        | icon | size | modified     | # id
 docs/                         | 󰉋    | 4096 | Feb 21 12:00 | # id:2c55e901
 notes.txt                     | 󰈙    |   12 | Feb 21 11:58 | # id:9f12ab3d
@@ -125,6 +127,7 @@ Rules:
 11. To navigate to parent directory after save, insert an empty line directly below `../`.
 12. Directory entries are listed before regular files.
 13. Icon column is inferred from entry kind and common filetypes (Nerd Font by default, ASCII via `--ascii-icons`).
+14. If a new line starts with `cd <path>` and path is an existing directory, all other edits are ignored for that save and redact navigates there (`~` and `~/...` are supported).
 
 ## Clipboard
 
